@@ -2705,7 +2705,12 @@ json.dump(data, sys.stdout)
             self.assertIn(
                 "countDocuments(",
                 text,
-                msg=f"{js.name} should guard inserts with an existence check (#612)",
+                msg=f"{js.name} should report the resulting collection size",
+            )
+            self.assertIn(
+                "duplicateKeyCode",
+                text,
+                msg=f"{js.name} should tolerate duplicate keys on direct re-runs (#612)",
             )
 
     def _set_blocked_role_prefixes(self, prefixes):
@@ -3043,6 +3048,29 @@ class InitDataAttemptMarkerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, msg=result.stdout + result.stderr)
         self.assertFalse(marker.exists(), "no marker may be written when no scripts run")
         self.assertFalse(self.file_runs.exists(), "no user script should run")
+
+    def test_script_error_uses_noninteractive_mongosh_exit_status(self):
+        # Interactive stdin reports JavaScript errors but exits zero at EOF.
+        mongosh = self.bin_dir / "mongosh"
+        mongosh.write_text(
+            "#!/bin/sh\n"
+            'if [ -n "$DOCUMENTDB_INIT_FILE" ]; then\n'
+            '  echo "SyntaxError: invalid initialization"\n'
+            '  case " $* " in\n'
+            '    *" --file /dev/stdin "*) exit 1 ;;\n'
+            "  esac\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        mongosh.chmod(0o755)
+        marker = self.root / "data" / ".documentdb-local" / "custom_data_attempted"
+        result = self._run(marker)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.exists())
+        self.assertIn("Failed to execute", result.stdout)
+        self.assertNotIn("Successfully executed", result.stdout)
+        self.assertNotIn("Database initialization completed successfully", result.stdout)
 
 
 class ValidateUsernameScriptTests(unittest.TestCase):

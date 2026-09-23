@@ -40,6 +40,8 @@ isolated so one class's failure doesn't cascade.
 
 from __future__ import annotations
 
+import gzip
+import json
 import os
 import pathlib
 import re
@@ -102,6 +104,20 @@ _SKIP_UNLESS_IMAGE = unittest.skipUnless(
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
+
+def _sample_data_counts(
+    sample_dir: pathlib.Path = pathlib.Path(__file__).resolve().parents[2] / "sample-data",
+) -> dict[str, int]:
+    counts = {}
+    for collection in ("stores", "ratings"):
+        source = sample_dir / f"StoreData.{collection}.json.gz"
+        with gzip.open(source, "rt", encoding="utf-8") as stream:
+            documents = json.load(stream)
+        if not isinstance(documents, list) or not documents:
+            raise ValueError(f"{source} must contain a non-empty document array")
+        counts[collection] = len(documents)
+    return counts
+
 
 def _docker(*args: str, check: bool = True, capture: bool = True,
             timeout: int | None = None) -> subprocess.CompletedProcess:
@@ -1120,7 +1136,8 @@ class BuiltInSampleDataTests(_ContainerTestBase):
 
     ENTRYPOINT_FLAGS = ["--init-data", "true"]
 
-    def test_sampledb_users_collection_has_documents(self):
+    def test_store_data_stores_collection_has_documents(self):
+        expected_count = _sample_data_counts()["stores"]
         # The readiness marker is emitted after init-data has run, but
         # keep a small retry loop as defense against any future change
         # to the entrypoint's init ordering.
@@ -1128,18 +1145,48 @@ class BuiltInSampleDataTests(_ContainerTestBase):
         result = None
         while time.monotonic() < deadline:
             result = self._mongosh(
-                "db.getSiblingDB('sampledb').users.countDocuments({})",
+                "db.getSiblingDB('StoreData').stores.countDocuments({})",
             )
             if result.returncode == 0:
                 last = _last_nonempty_line(result.stdout)
-                if last.isdigit() and int(last) > 0:
+                if last.isdigit() and int(last) == expected_count:
                     return
             time.sleep(2)
         self.fail(
-            "sampledb.users is empty or unreadable after 30s; the "
-            "built-in sample-data scripts did not populate it.\n"
+            f"StoreData.stores did not reach the expected {expected_count} "
+            "documents from the sample file after 30s.\n"
             f"last mongosh stdout:\n{getattr(result, 'stdout', '')}\n"
             f"last mongosh stderr:\n{getattr(result, 'stderr', '')}"
+        )
+
+    def test_store_data_counts_and_extended_json_types(self):
+        result = self._mongosh(
+            f"const expected = {json.dumps(_sample_data_counts())};\n"
+            """
+            const database = db.getSiblingDB('StoreData');
+            const store = database.stores.findOne({_id: 'binary-test'});
+            const validTypes = store &&
+                store.logo && store.logo._bsontype === 'Binary' &&
+                store.signature && store.signature._bsontype === 'Binary' &&
+                store.storeOpeningDate instanceof Date &&
+                store.lastUpdated && store.lastUpdated._bsontype === 'Timestamp';
+            printjson({
+                stores: database.stores.countDocuments({}),
+                ratings: database.ratings.countDocuments({}),
+                validTypes
+            });
+            if (database.stores.countDocuments({}) !== expected.stores ||
+                database.ratings.countDocuments({}) !== expected.ratings ||
+                !validTypes) {
+                quit(1);
+            }
+            """
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"StoreData validation failed\nstdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}",
         )
 
 
@@ -1415,10 +1462,14 @@ class SampleDataRestartIdempotencyTests(unittest.TestCase):
             name=name,
         )
 
-    def _user_count(self, container: str) -> str:
+    def _sample_counts(self, container: str) -> dict[str, int]:
         result = _mongosh_exec(
             container,
-            "db.getSiblingDB('sampledb').users.countDocuments({})",
+            "const database = db.getSiblingDB('StoreData');"
+            "print(JSON.stringify({"
+            "stores: database.stores.countDocuments({}),"
+            "ratings: database.ratings.countDocuments({})"
+            "}));",
             username=DEFAULT_USERNAME,
             password=self.password,
         )
@@ -1427,21 +1478,22 @@ class SampleDataRestartIdempotencyTests(unittest.TestCase):
             f"countDocuments failed\nstdout:\n{result.stdout}\n"
             f"stderr:\n{result.stderr}",
         )
-        return _last_nonempty_line(result.stdout)
+        return json.loads(_last_nonempty_line(result.stdout))
 
     def test_second_boot_skips_seed_and_does_not_crash(self):
+        expected_counts = _sample_data_counts()
         self.volume = f"docdb-image-test-vol-{uuid.uuid4().hex[:8]}"
         first: str | None = None
         second: str | None = None
         try:
-            # First boot: seeds sampledb and writes the one-shot marker.
+            # First boot: seeds StoreData and writes the one-shot marker.
             first = self._start(
                 f"{CONTAINER_PREFIX}-restart-a-{uuid.uuid4().hex[:6]}"
             )
             _wait_for_ready(first)
             self.assertEqual(
-                self._user_count(first), "5",
-                "sampledb.users should have 5 docs after first-boot seeding",
+                self._sample_counts(first), expected_counts,
+                "StoreData counts should match the sample files after first-boot seeding",
             )
             _cleanup_container(first)
             first = None
@@ -1466,8 +1518,8 @@ class SampleDataRestartIdempotencyTests(unittest.TestCase):
                 "second boot must not fail re-running the seed",
             )
             self.assertEqual(
-                self._user_count(second), "5",
-                "sampledb.users must still have exactly 5 docs (no "
+                self._sample_counts(second), expected_counts,
+                "StoreData counts must still match the sample files (no "
                 "duplicate-key crash, no data loss) on second boot",
             )
         finally:
@@ -1821,6 +1873,48 @@ class BakedFingerprintSeamTests(unittest.TestCase):
         # The identifier never changes; the discriminators are state and/or
         # the checkpoint location (a clean stop advances the checkpoint).
         self.assertEqual(marker_lines[0], live_lines[0], res.stdout)
+
+
+@_SKIP_UNLESS_IMAGE
+class InvalidCustomInitTests(unittest.TestCase):
+    def _assert_init_fails(self, script: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="docdb-image-invalid-init-") as directory:
+            os.chmod(directory, 0o755)
+            path = pathlib.Path(directory) / "00-invalid.js"
+            path.write_text(script, encoding="utf-8")
+            path.chmod(0o644)
+            container = None
+            try:
+                container = _start_container(
+                    os.environ["DOCUMENTDB_LOCAL_IMAGE"],
+                    extra_run_args=["-v", f"{directory}:/init_doc_db.d:ro"],
+                    entrypoint_flags=[
+                        "--username", DEFAULT_USERNAME,
+                        "--password", _random_password(),
+                        "--init-data-path", "/init_doc_db.d",
+                        "--skip-init-data",
+                    ],
+                )
+                stopped = _docker("wait", container, timeout=DEFAULT_READY_TIMEOUT)
+                self.assertNotEqual(stopped.stdout.strip(), "0")
+                logs = _docker("logs", container)
+                combined = logs.stdout + logs.stderr
+                self.assertIn("Custom data initialization failed", combined)
+                self.assertNotIn(READY_LOG, combined)
+                self.assertNotIn("Custom data initialization completed.", combined)
+                marker_dir = f"{container}:/data/.documentdb-local"
+                _docker("cp", marker_dir, str(pathlib.Path(directory) / "markers"))
+                markers = pathlib.Path(directory) / "markers"
+                self.assertTrue((markers / "custom_data_attempted").is_file())
+                self.assertFalse((markers / "custom_data_succeeded").exists())
+            finally:
+                _cleanup_container(container)
+
+    def test_syntax_error_aborts_initialization(self):
+        self._assert_init_fails("const broken = ;\n")
+
+    def test_runtime_error_aborts_initialization(self):
+        self._assert_init_fails("throw new Error('intentional custom-init failure');\n")
 
 
 if __name__ == "__main__":
